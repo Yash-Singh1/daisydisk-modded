@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from macho import add_library, patch_fifo, repack_helper
+from macho import add_library, patch_fifo, patch_signature_check, repack_helper
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path('/Applications/DaisyDisk.app')
@@ -74,6 +74,7 @@ def patch_executable(executable, work, architectures, require_fifo):
     # after editing. Derive everything from the staged source, including digests.
     patched_slices = []
     fifo_status = {}
+    signature_status = {}
     for arch in architectures:
         thin = work / f'DaisyDisk-{arch}'
         if len(architectures) == 1:
@@ -88,6 +89,12 @@ def patch_executable(executable, work, architectures, require_fifo):
             if require_fifo:
                 raise SystemExit(message)
             print(f'{message}; this slice keeps the original deletion behavior.', flush=True)
+        # The vendor binary verifies its own code signature at startup and
+        # exits before AppKit starts when it does not match. No local build
+        # can satisfy that check, so the branch that makes it fatal goes.
+        if not patch_signature_check(binary, text, arch):
+            raise SystemExit(f'{arch}: unrecognized startup signature-check layout')
+        signature_status[arch] = True
         thin.write_bytes(binary)
         patched_slices.append(thin)
     if len(patched_slices) == 1:
@@ -95,7 +102,7 @@ def patch_executable(executable, work, architectures, require_fifo):
     else:
         run('xcrun', 'lipo', '-create', *patched_slices, '-output', executable)
     executable.chmod(0o755)
-    return fifo_status
+    return fifo_status, signature_status
 
 
 def check_requirement(code, requirement, description):
@@ -144,6 +151,10 @@ def wire_admin_helper(contents, architectures, ad_hoc):
 
 def build(app, work, source, require_fifo, ad_hoc):
     run('/usr/bin/ditto', '--noqtn', source, app)
+    # --noqtn still copies the source's quarantine stamp on current macOS, and
+    # Gatekeeper blocks a quarantined local build at first launch.
+    subprocess.run(['/usr/bin/xattr', '-dr', 'com.apple.quarantine', str(app)],
+                   capture_output=True)
     contents = app / 'Contents'
     info_path = contents / 'Info.plist'
     info = plistlib.loads(info_path.read_bytes())
@@ -163,7 +174,7 @@ def build(app, work, source, require_fifo, ad_hoc):
         '-Wno-unused-parameter', '-framework', 'Cocoa', '-framework', 'QuartzCore',
         '-weak_framework', 'UniformTypeIdentifiers', '-install_name', LIBRARY_PATH,
         ROOT / 'native/DaisyDiskLocal.m', ROOT / 'native/Reports.m', '-o', library)
-    fifo_status = patch_executable(executable, work, architectures, require_fifo)
+    fifo_status, signature_status = patch_executable(executable, work, architectures, require_fifo)
 
     admin_helper = wire_admin_helper(contents, architectures, ad_hoc)
     info.update(CFBundleIdentifier=CUSTOM_ID, CFBundleDisplayName=APP_NAME,
@@ -204,6 +215,7 @@ def build(app, work, source, require_fifo, ad_hoc):
     return {'source': str(source), 'source_sha256': digest,
             'version': info['CFBundleShortVersionString'], 'architectures': architectures,
             'signing': 'ad hoc' if ad_hoc else IDENTITY, 'named_pipe_fix': fifo_status,
+            'signature_check': signature_status,
             'admin_helper': admin_helper, 'ui_hooks': checks}
 
 

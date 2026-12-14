@@ -1,7 +1,8 @@
 import struct
 import unittest
 
-from macho import (add_library, arm_branch_delta, patch_fifo, repack_helper)
+from macho import (add_library, arm_branch_delta, patch_fifo, patch_signature_check,
+                   repack_helper)
 
 LABEL = b'com.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
 CUSTOM_LABEL = b'dev.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
@@ -30,16 +31,15 @@ def helper_image():
     return info + FILLER + launchd + FILLER + info + FILLER + launchd
 
 
-def thin_executable(text_start=0x300):
+def thin_executable(text_start=0x300, body=b'code'):
     """A 64-bit Mach-O header with one segment and a small code section."""
-    code = b'code'
-    binary = bytearray(text_start) + code
+    binary = bytearray(text_start) + bytes(body)
     segment_size = 72 + 80
     struct.pack_into('<8I', binary, 0, 0xFEEDFACF, 0x100000C, 0, 2, 1, segment_size, 0, 0)
     struct.pack_into('<II16sQQQQIIII', binary, 32,
                      0x19, segment_size, b'__TEXT', 0, len(binary), 0, len(binary), 5, 5, 1, 0)
     struct.pack_into('<16s16sQQI', binary, 32 + 72, b'__text', b'__TEXT',
-                     text_start, len(code), text_start)
+                     text_start, len(body), text_start)
     return binary
 
 
@@ -156,6 +156,62 @@ class HelperRepackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'same length'):
             repack_helper(bytearray(helper_image()), LABEL, b'short', RULE, CLIENT_RULE,
                           APP_ID, CUSTOM_APP_ID)
+
+
+def arm_word(offset, target_offset):
+    """A bl word at offset branching to target_offset (vmaddr equals file offset)."""
+    delta = (target_offset - offset) // 4
+    return struct.pack('<I', 0x94000000 | (delta & 0x03FFFFFF))
+
+
+def arm_tbz(offset, target_offset):
+    delta = (target_offset - offset) // 4
+    return struct.pack('<I', 0x36000000 | ((delta & 0x3FFF) << 5))
+
+
+NOP = struct.pack('<I', 0xD503201F)
+
+
+class SignatureCheckTests(unittest.TestCase):
+    def test_arm_check_branch_is_removed(self):
+        body = bytearray(56)
+        body[0:4] = arm_tbz(0, 24)          # the check result branch
+        body[24:28] = arm_word(24, 28)      # bl into the fatal stub
+        stub = (struct.pack('<2I', 0xA9BF7BFD, 0x910003FD)
+                + struct.pack('<2I', 0x90000000, 0x91000000)
+                + arm_word(44, 48)          # bl NSLog
+                + struct.pack('<I', 0x52800020)
+                + arm_word(52, 56))         # bl exit
+        body[28:28 + len(stub)] = stub
+        binary = thin_executable(body=bytes(body))
+        text = (0x300, 0x300 + len(body))
+        self.assertTrue(patch_signature_check(binary, text, 'arm64'))
+        self.assertEqual(binary[0x300:0x304], NOP)
+        self.assertEqual(binary[0x300 + 24:0x300 + 28], body[24:28])
+
+    def test_intel_check_branch_is_removed(self):
+        body = bytearray(56)
+        body[0:5] = b'\xe8\x01\x00\x00\x00'          # callq check
+        body[5:7] = b'\x84\xc0'                      # test %al, %al
+        body[7:13] = b'\x0f\x84' + struct.pack('<i', 7)  # je -> 20
+        body[20:25] = b'\xe8\x05\x00\x00\x00'        # callq into the stub
+        stub = (b'\x55\x48\x89\xe5\x48\x8d\x3d\x00\x00\x00\x00\x31\xc0'
+                b'\xe8\x00\x00\x00\x00\x6a\x01\x5f\xe8\x00\x00\x00\x00')
+        body[30:30 + len(stub)] = stub
+        binary = thin_executable(body=bytes(body))
+        text = (0x300, 0x300 + len(body))
+        self.assertTrue(patch_signature_check(binary, text, 'x86_64'))
+        self.assertEqual(binary[0x300 + 7:0x300 + 13], b'\x90' * 6)
+        self.assertEqual(binary[0x300:0x300 + 7], body[0:7])
+
+    def test_unfamiliar_layout_is_left_alone(self):
+        for architecture in ('arm64', 'x86_64'):
+            with self.subTest(architecture=architecture):
+                binary = thin_executable(body=b'\x00' * 64)
+                text = (0x300, 0x340)
+                original = bytes(binary)
+                self.assertFalse(patch_signature_check(binary, text, architecture))
+                self.assertEqual(binary, original)
 
 
 if __name__ == '__main__':

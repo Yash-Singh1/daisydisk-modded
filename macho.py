@@ -118,6 +118,114 @@ def patch_fifo(binary, text, architecture):
     return True
 
 
+def image_base(binary):
+    """The virtual address the executable maps at (__TEXT vmaddr minus file offset)."""
+    count, = struct.unpack_from('<I', binary, 16)
+    offset = 32
+    for _ in range(count):
+        kind, length = struct.unpack_from('<II', binary, offset)
+        if kind == 0x19:
+            segment = bytes(binary[offset + 8:offset + 24]).rstrip(b'\x00')
+            if segment == b'__TEXT':
+                vmaddr, _, fileoff, _ = struct.unpack_from('<QQQQ', binary, offset + 24)
+                return vmaddr - fileoff
+        offset += length
+    raise ValueError('no __TEXT segment')
+
+
+def patch_signature_check(binary, text, architecture):
+    """Neutralize the vendor's startup self-signature check.
+
+    main() validates the app against Apple-anchored requirements no local
+    build can satisfy, logs "Invalid code signature", and exits before
+    AppKit starts. The fatal path is one conditional branch into one
+    NSLog+exit(1) stub. Locate that stub, the one branch into it, and
+    remove the branch so startup continues regardless of the result.
+    Returns True when the expected layout was found and patched.
+    """
+    start, end = text
+    base = image_base(binary)
+    if architecture == 'arm64':
+        # stp x29,x30,[sp,#-16]!; mov x29,sp; adrp x0,...; add x0,x0,#...;
+        # bl _NSLog; mov w0,#1; bl _exit
+        stubs = []
+        offset = start
+        while offset + 28 <= end:
+            words = struct.unpack_from('<7I', binary, offset)
+            if (words[0] == 0xA9BF7BFD and words[1] == 0x910003FD
+                    and (words[2] & 0x9F00001F) == 0x90000000
+                    and (words[3] & 0xFFC003FF) == 0x91000000
+                    and (words[4] & 0xFC000000) == 0x94000000
+                    and words[5] == 0x52800020
+                    and (words[6] & 0xFC000000) == 0x94000000):
+                stubs.append(offset)
+            offset += 4
+        if len(stubs) != 1:
+            return False
+        stub = base + stubs[0]
+        sites = []
+        branches = []
+        offset = start
+        while offset + 4 <= end:
+            word, = struct.unpack_from('<I', binary, offset)
+            if (word & 0xFC000000) == 0x94000000:
+                imm = word & 0x03FFFFFF
+                if imm & (1 << 25):
+                    imm -= 1 << 26
+                if base + offset + imm * 4 == stub:
+                    sites.append(offset)
+            # tbz w0, #0, <target>: the check result bit deciding startup.
+            if ((word & 0xFF000000) == 0x36000000 and (word & 0x00F8001F) == 0):
+                imm14 = (word >> 5) & 0x3FFF
+                if imm14 & (1 << 13):
+                    imm14 -= 1 << 14
+                branches.append((offset, base + offset + imm14 * 4))
+            offset += 4
+        # The stub is reached by a bl from the fatal path, which the check's
+        # tbz targets from far earlier in main().
+        if len(sites) != 1:
+            return False
+        site = base + sites[0]
+        fatal = [offset for offset, target in branches if target == site]
+        if len(fatal) != 1:
+            return False
+        struct.pack_into('<I', binary, fatal[0], 0xD503201F)  # nop
+        return True
+    # pushq %rbp; mov %rsp,%rbp; lea <string>(%rip),%rdi; xor %eax,%eax;
+    # call _NSLog; push $1; pop %rdi; call _exit
+    pattern = re.compile(rb'\x55\x48\x89\xe5\x48\x8d\x3d.{4}\x31\xc0\xe8.{4}\x6a\x01\x5f\xe8',
+                         re.DOTALL)
+    stubs = [match.start() for match in pattern.finditer(bytes(binary), start, end)]
+    if len(stubs) != 1:
+        return False
+    stub = base + stubs[0]
+    sites = []
+    branches = []
+    offset = start
+    while offset + 6 <= end:
+        if binary[offset] == 0xE8:
+            displacement, = struct.unpack_from('<i', binary, offset + 1)
+            if base + offset + 5 + displacement == stub:
+                sites.append(offset)
+        if bytes(binary[offset:offset + 2]) == b'\x0f\x84':  # je rel32
+            displacement, = struct.unpack_from('<i', binary, offset + 2)
+            target = base + offset + 6 + displacement
+            if (bytes(binary[offset - 2:offset]) == b'\x84\xc0'  # test %al, %al
+                    and binary[offset - 7] == 0xE8):  # callq check
+                branches.append((offset, target))
+        offset += 1
+    # The stub is reached by a call from the fatal path, which the check's
+    # je targets from far earlier in main().
+    if len(sites) != 1:
+        return False
+    site = base + sites[0]
+    fatal = [offset for offset, target in branches if target == site]
+    if len(fatal) != 1:
+        return False
+    binary[fatal[0]:fatal[0] + 6] = b'\x90' * 6
+    return True
+
+
 PLIST_SPAN = re.compile(rb'<\?xml[\s\S]*?</plist>')
 
 

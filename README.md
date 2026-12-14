@@ -69,12 +69,14 @@ Runtime hooks check the private method signatures they call. The binary patch lo
 
 The local build uses the Hardened Runtime with the library-validation exception for the bundled extension and framework. Administrator scans work through the repacked helper described above; the vendor app and its helper are not modified. The custom app needs its own Full Disk Access grant if you choose to grant it.
 
+The vendor binary checks its own code signature at startup and exits when the check fails, and no local build can satisfy Apple-anchored requirements. The builder removes the one branch that makes that check fatal, on both architectures, so a locally signed copy can start. The check itself still runs; the registration window may still show a signature warning. The builder also strips the quarantine flag the source download carries, because Gatekeeper blocks a quarantined local build.
+
 ## Source layout
 
 | Path | Purpose |
 | --- | --- |
 | `build.py` | Bundle staging, helper repacking, signing, installation, and compatibility checks |
-| `macho.py` | Load-command, named-pipe, and helper plist changes for each Mach-O slice |
+| `macho.py` | Load-command, named-pipe, signature-check, and helper plist changes for each Mach-O slice |
 | `native/DaisyDiskLocal.m` | AppKit commands and private API adapters |
 | `native/Reports.m` | Scan snapshots, report validation, and report viewer |
 | [`docs/report-format.md`](docs/report-format.md) | Report file format |
