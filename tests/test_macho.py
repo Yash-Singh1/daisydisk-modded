@@ -1,0 +1,162 @@
+import struct
+import unittest
+
+from macho import (add_library, arm_branch_delta, patch_fifo, repack_helper)
+
+LABEL = b'com.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
+CUSTOM_LABEL = b'dev.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
+RULE = (b'identifier com.daisydiskapp.DaisyDiskStandAlone and '
+        b'certificate leaf[subject.CN] = "Vendor CA"')
+CLIENT_RULE = b'identifier local.daisydisk.Custom and certificate leaf[subject.CN] = "Local CA"'
+APP_ID = b'com.daisydiskapp.DaisyDiskStandAlone'
+CUSTOM_APP_ID = b'local.daisydisk.Custom'
+FILLER = b'\xde\xad\xbe\xef' * 3
+
+
+def plist_span(body):
+    return (b'<?xml version="1.0"?><plist version="1.0"><dict>' + body
+            + b'</dict></plist>')
+
+
+def helper_image():
+    """Two slices, each with an info plist and a launchd plist, like the vendor helper."""
+    info = plist_span(
+        b'<key>CFBundleIdentifier</key><string>' + LABEL + b'</string>'
+        b'<key>SMAuthorizedClients</key><array><string>' + RULE + b'</string></array>')
+    launchd = plist_span(
+        b'<key>Label</key><string>' + LABEL + b'</string>'
+        b'<key>MachServices</key><dict><key>' + LABEL + b'</key><true/></dict>'
+        b'<key>AssociatedBundleIdentifiers</key><string>' + APP_ID + b'</string>')
+    return info + FILLER + launchd + FILLER + info + FILLER + launchd
+
+
+def thin_executable(text_start=0x300):
+    """A 64-bit Mach-O header with one segment and a small code section."""
+    code = b'code'
+    binary = bytearray(text_start) + code
+    segment_size = 72 + 80
+    struct.pack_into('<8I', binary, 0, 0xFEEDFACF, 0x100000C, 0, 2, 1, segment_size, 0, 0)
+    struct.pack_into('<II16sQQQQIIII', binary, 32,
+                     0x19, segment_size, b'__TEXT', 0, len(binary), 0, len(binary), 5, 5, 1, 0)
+    struct.pack_into('<16s16sQQI', binary, 32 + 72, b'__text', b'__TEXT',
+                     text_start, len(code), text_start)
+    return binary
+
+
+def intel_dispatch(near_directory):
+    # Place the three original destinations at known locations in a NOP buffer.
+    code = bytearray(b'\x90' * 200)
+    start, directory, skip = 6, 64, 160
+    dir_end = start + (14 if near_directory else 10)
+    dir_jump = (b'\x0f\x84' + struct.pack('<i', directory - dir_end) if near_directory
+                else b'\x74' + struct.pack('<b', directory - dir_end))
+    file = dir_end + 9
+    code[:6] = bytes.fromhex('8b 85 00 00 00 00')
+    code[start:file] = (b'\x83\xf8\x05\x74' + bytes([file - start - 5]) +
+                        b'\x83\xf8\x02' + dir_jump + b'\x83\xf8\x01\x0f\x85' +
+                        struct.pack('<i', skip - file))
+    code[file:file + 3] = bytes.fromhex('48 8b 3d')
+    code[directory:directory + 3] = bytes.fromhex('48 85 db')
+    code[skip:skip + 2] = bytes.fromhex('4c 8b')
+    return code, start, file, directory, skip
+
+
+class MachOTests(unittest.TestCase):
+    def test_library_uses_only_header_padding(self):
+        binary = thin_executable()
+        text = add_library(binary, '@executable_path/Test.dylib')
+        self.assertEqual(text, (0x300, 0x304))
+        self.assertEqual(binary[text[0]:text[1]], b'code')
+        count, command_bytes = struct.unpack_from('<II', binary, 16)
+        command, length, name_offset = struct.unpack_from('<III', binary, 184)
+        self.assertEqual((count, command, command_bytes), (2, 0xC, 152 + length))
+        self.assertTrue(binary[184 + name_offset:].startswith(b'@executable_path/Test.dylib\0'))
+
+    def test_library_refuses_to_overwrite_code(self):
+        binary = thin_executable(text_start=184)
+        original = bytes(binary)
+        with self.assertRaisesRegex(ValueError, 'no room'):
+            add_library(binary, '@executable_path/Test.dylib')
+        self.assertEqual(binary, original)
+
+    def test_intel_patch_preserves_original_branch_destinations(self):
+        for near_directory in (False, True):
+            with self.subTest(near_directory=near_directory):
+                code, start, file, directory, skip = intel_dispatch(near_directory)
+                text = (0, len(code))
+                self.assertTrue(patch_fifo(code, text, 'x86_64'))
+                self.assertEqual(code[start:start + 4], bytes.fromhex('83 f8 02 72'))
+                self.assertEqual(start + 5 + code[start + 4], file)
+                end = start + (11 if near_directory else 7)
+                width = 4 if near_directory else 1
+                self.assertEqual(end + int.from_bytes(code[end - width:end], 'little', signed=True),
+                                 directory)
+                self.assertEqual(file + struct.unpack_from('<i', code, file - 4)[0], skip)
+                self.assertFalse(patch_fifo(code, text, 'x86_64'))
+
+    def test_arm_patch_preserves_original_branch_destinations(self):
+        code = bytearray(192)
+        start, directory, skip = 4, 64, 128
+
+        def branch(pc, target, condition):
+            return 0x54000000 | (((target - pc) // 4) << 5) | condition
+
+        struct.pack_into('<7I', code, 0, 0xB940D3E8, 0x7100151F,
+                         branch(start + 4, start + 24, 0), 0x7100091F,
+                         branch(start + 12, directory, 0), 0x7100051F,
+                         branch(start + 20, skip, 1))
+        code[directory:directory + 4] = bytes.fromhex('f5 03 16 aa')
+        code[skip:skip + 4] = bytes.fromhex('e0 03 18 aa')
+
+        self.assertTrue(patch_fifo(code, (0, len(code)), 'arm64'))
+        cmp_dir, eq_dir, cmp_file, orr, ccmp, ne_skip = struct.unpack_from('<6I', code, start)
+        self.assertEqual((cmp_dir, cmp_file, orr, ccmp), (0x7100091F, 0x7100051F, 0x321F0108, 0x7A471904))
+        self.assertEqual(start + 4 + arm_branch_delta(eq_dir), directory)
+        self.assertEqual(start + 20 + arm_branch_delta(ne_skip), skip)
+
+    def test_unknown_or_ambiguous_dispatch_stays_intact(self):
+        fixture, *_ = intel_dispatch(False)
+        for code in (bytearray(200), fixture + fixture):
+            original = bytes(code)
+            self.assertFalse(patch_fifo(code, (0, len(code)), 'x86_64'))
+            self.assertEqual(code, original)
+
+
+class HelperRepackTests(unittest.TestCase):
+    def test_repack_preserves_size_and_retargets_everything(self):
+        import plistlib
+        import re
+
+        image = helper_image()
+        patched, counts = repack_helper(bytearray(image), LABEL, CUSTOM_LABEL, RULE,
+                                        CLIENT_RULE, APP_ID, CUSTOM_APP_ID)
+        self.assertEqual(len(patched), len(image))
+        self.assertEqual(counts, {'client_rules': 2, 'associated_ids': 2, 'padded_spans': 4})
+        self.assertNotIn(LABEL, patched)
+        self.assertEqual(patched.count(CUSTOM_LABEL), image.count(LABEL))
+        spans = re.findall(rb'<\?xml[\s\S]*?</plist>', patched)
+        self.assertEqual(len(spans), 4)
+        for span in spans:
+            plist = plistlib.loads(span)
+            if 'SMAuthorizedClients' in plist:
+                self.assertEqual(plist['SMAuthorizedClients'], [CLIENT_RULE.decode()])
+                self.assertEqual(plist.get('CFBundleIdentifier'), CUSTOM_LABEL.decode())
+            else:
+                self.assertEqual(plist.get('AssociatedBundleIdentifiers'), CUSTOM_APP_ID.decode())
+                self.assertEqual(plist.get('Label'), CUSTOM_LABEL.decode())
+                self.assertEqual(plist.get('MachServices'), {CUSTOM_LABEL.decode(): True})
+
+    def test_repack_refuses_growth(self):
+        long_rule = RULE + b' and something much longer that cannot fit'
+        with self.assertRaisesRegex(ValueError, 'does not fit'):
+            repack_helper(bytearray(helper_image()), LABEL, CUSTOM_LABEL, RULE,
+                          long_rule, APP_ID, CUSTOM_APP_ID)
+
+    def test_repack_refuses_different_label_length(self):
+        with self.assertRaisesRegex(ValueError, 'same length'):
+            repack_helper(bytearray(helper_image()), LABEL, b'short', RULE, CLIENT_RULE,
+                          APP_ID, CUSTOM_APP_ID)
+
+
+if __name__ == '__main__':
+    unittest.main()
