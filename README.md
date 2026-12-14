@@ -4,10 +4,13 @@ Builds a separate, locally signed copy of standalone DaisyDisk. The custom app h
 
 Support ends at **DaisyDisk 4.34.5**. Build and report checks cover the standalone 4.34.5 release on Apple silicon and Intel.
 
-- **Cmd+Shift+C** copies the current folder path. **Ctrl+Shift+C** copies the path under the pointer. The pie chart and sidebar also have a **Copy File Path** context-menu command.
-- **Local > Export Report** saves the whole scan as a portable file. **Local > Import Report** opens an expandable, read-only report on another Mac with DaisyDisk Custom.
-- **Scan as Administrator** uses a repacked copy of DaisyDisk's own privileged helper, bound to the local signing identity under its own launchd label.
-- Maximizing fills the available screen. The Collector patch lets recursive deletion remove named pipes.
+## Features
+
+- **Copy the current folder path** with Cmd+Shift+C.
+- **Copy the path under the pointer** with Ctrl+Shift+C, or right-click an item in the pie chart or sidebar and choose **Copy File Path**.
+- **Export and import reports** from the Local menu. Save a full scan on one Mac and browse it on another Mac running DaisyDisk Custom.
+- **Maximize the window** to fill the available screen space.
+- **Delete folders containing named pipes** in the Collector. It now removes the pipes along with the rest of the folder.
 
 ## Build for review
 
