@@ -226,6 +226,60 @@ def patch_signature_check(binary, text, architecture):
     return True
 
 
+def retarget_helper_client_checks(binary, templates, replacement, stock_ids, custom_id):
+    """Retarget the helper's runtime client validation at the local build.
+
+    Beyond the SMAuthorizedClients plist (which smd consults at install
+    time), the helper validates the connecting app at run time against
+    hardcoded Apple-anchored requirement templates plus the client's team
+    identifier and bundle identifier, all belonging to the vendor. Rebind
+    every check to the local identity: the templates become a constant
+    certificate-anchored requirement (whitespace-padded to preserve byte
+    lengths), the expected bundle identifiers are rewritten in place, and
+    the team-identifier branch is removed (a self-signed build has no team
+    id; the requirement and bundle-id checks still bind the client). The
+    check stays on; it just trusts the local signing identity instead of
+    Software Ambience's. Returns the new bytes and a dict of counts.
+    """
+    binary = bytearray(binary)
+    counts = {}
+    for index, old in enumerate(templates):
+        if len(replacement) > len(old):
+            raise ValueError('replacement requirement does not fit the template')
+        new = replacement + b' ' * (len(old) - len(replacement))
+        count = binary.count(old)
+        if count == 0:
+            raise ValueError('requirement template not found in the helper')
+        binary = binary.replace(old, new)
+        counts[f'template_{index}'] = count
+    for old_id in stock_ids:
+        old = old_id + b'\0'
+        new = custom_id + b'\0' + b'\0' * (len(old) - len(custom_id) - 1)
+        count = binary.count(old)
+        if count == 0:
+            raise ValueError(f'expected client identifier {old_id!r} not found')
+        binary = binary.replace(old, new)
+        counts[f'client_id_{old_id.decode()}'] = count
+    # arm64: mov x2, x26; bl <isEqualToString stub>; cbz w0, <team-mismatch>
+    arm_sites = []
+    for match in re.finditer(re.escape(struct.pack('<I', 0xAA1A03E2)), binary):
+        offset = match.start()
+        second, third = struct.unpack_from('<2I', binary, offset + 4)
+        if ((second & 0xFC000000) == 0x94000000
+                and (third & 0xFFE0001F) == 0x34000000):
+            arm_sites.append(offset)
+    if len(arm_sites) != 1:
+        raise ValueError(f'expected one arm64 team-identifier branch, found {len(arm_sites)}')
+    struct.pack_into('<I', binary, arm_sites[0] + 8, 0xD503201F)  # nop
+    # x86_64: mov rdx,r14; callq *%rbx; test %al,%al; je <team-mismatch>
+    x86_sites = [match.start() for match in re.finditer(rb'\x4c\x89\xf2\xff\xd3\x84\xc0\x74', binary)]
+    if len(x86_sites) != 1:
+        raise ValueError(f'expected one intel team-identifier branch, found {len(x86_sites)}')
+    binary[x86_sites[0] + 7:x86_sites[0] + 9] = b'\x90' * 2
+    counts['team_branches_removed'] = 2
+    return bytes(binary), counts
+
+
 PLIST_SPAN = re.compile(rb'<\?xml[\s\S]*?</plist>')
 
 

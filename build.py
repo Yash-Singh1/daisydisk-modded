@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import tempfile
 
-from macho import add_library, patch_fifo, patch_signature_check, repack_helper
+from macho import (add_library, patch_fifo, patch_signature_check, repack_helper,
+                   retarget_helper_client_checks)
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path('/Applications/DaisyDisk.app')
@@ -20,6 +21,7 @@ APP_NAME = 'DaisyDisk Custom'
 OUTPUT = BUILD / f'{APP_NAME}.app'
 INSTALL = Path.home() / 'Applications' / OUTPUT.name
 SOURCE_ID = 'com.daisydiskapp.DaisyDiskStandAlone'
+MAS_ID = 'com.daisydiskapp.DaisyDisk'
 CUSTOM_ID = 'local.daisydisk.Custom'
 HELPER = f'{SOURCE_ID}.AdminHelper'
 # The custom helper runs under its own launchd label so it never replaces the
@@ -29,11 +31,24 @@ HELPER = f'{SOURCE_ID}.AdminHelper'
 CUSTOM_HELPER = f'dev.{SOURCE_ID.split(".", 1)[1]}.AdminHelper'
 VENDOR_CLIENT_RULE = (f'identifier {SOURCE_ID} and certificate leaf[subject.CN] = '
                       '"Developer ID Application: Software Ambience Corp. (4CBU3JHV97)"')
+# The helper validates the connecting app at run time against these two
+# Apple-anchored requirement templates (the Mac App Store profile and the
+# Developer ID profile with the vendor's team id). No local build can
+# satisfy either, so the repack rewrites both into a constant requirement
+# bound to the local signing identity.
+VENDOR_REQUIREMENT_TEMPLATES = (
+    'anchor apple generic and identifier "%@" and certificate 1[field.1.2.840.113635.100.6.2.1]'
+    ' /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */',
+    'anchor apple generic and identifier "%@" and certificate 1[field.1.2.840.113635.100.6.2.6]'
+    ' /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */'
+    ' and certificate leaf[subject.OU] = "%@"',
+)
 assert len(HELPER) == len(CUSTOM_HELPER) and HELPER != CUSTOM_HELPER
 IDENTITY_DIR = Path.home() / 'Library/Application Support/DaisyDiskLocal'
 KEYCHAIN = Path.home() / 'Library/Keychains/DaisyDiskLocal.keychain-db'
 IDENTITY = 'DaisyDisk Local Signing'
 CLIENT_REQUIREMENT = f'identifier {CUSTOM_ID} and certificate leaf[subject.CN] = "{IDENTITY}"'
+CLIENT_REQUIREMENT_QUOTED = f'identifier "{CUSTOM_ID}" and certificate leaf[subject.CN] = "{IDENTITY}"'
 HELPER_REQUIREMENT = f'identifier {CUSTOM_HELPER} and certificate leaf[subject.CN] = "{IDENTITY}"'
 LIBRARY_NAME = 'DaisyDiskLocal.dylib'
 LIBRARY_PATH = f'@executable_path/../Frameworks/{LIBRARY_NAME}'
@@ -142,11 +157,15 @@ def wire_admin_helper(contents, architectures, ad_hoc):
     if counts != {'client_rules': len(architectures), 'associated_ids': len(architectures),
                   'padded_spans': 2 * len(architectures)}:
         raise SystemExit(f'Unfamiliar helper layout, nothing installed: {counts}')
+    patched, gate_counts = retarget_helper_client_checks(
+        patched, [template.encode() for template in VENDOR_REQUIREMENT_TEMPLATES],
+        CLIENT_REQUIREMENT_QUOTED.encode(), (SOURCE_ID.encode(), MAS_ID.encode()),
+        CUSTOM_ID.encode())
     helper.write_bytes(patched)
     custom = helper.with_name(CUSTOM_HELPER)
     helper.rename(custom)
     return {'helper_id': CUSTOM_HELPER, 'client_requirement': CLIENT_REQUIREMENT,
-            'helper_requirement': HELPER_REQUIREMENT, **counts}
+            'helper_requirement': HELPER_REQUIREMENT, **counts, **gate_counts}
 
 
 def build(app, work, source, require_fifo, ad_hoc):

@@ -2,7 +2,7 @@ import struct
 import unittest
 
 from macho import (add_library, arm_branch_delta, patch_fifo, patch_signature_check,
-                   repack_helper)
+                   repack_helper, retarget_helper_client_checks)
 
 LABEL = b'com.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
 CUSTOM_LABEL = b'dev.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
@@ -212,6 +212,76 @@ class SignatureCheckTests(unittest.TestCase):
                 original = bytes(binary)
                 self.assertFalse(patch_signature_check(binary, text, architecture))
                 self.assertEqual(binary, original)
+
+
+TEMPLATE_A = ('anchor apple generic and identifier "%@" and certificate 1[field.1.2.840.113635.100.6.2.1]'
+              ' /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */')
+TEMPLATE_B = ('anchor apple generic and identifier "%@" and certificate 1[field.1.2.840.113635.100.6.2.6]'
+              ' /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */'
+              ' and certificate leaf[subject.OU] = "%@"')
+GATE_STOCK_ID = 'com.daisydiskapp.DaisyDiskStandAlone'
+GATE_MAS_ID = 'com.daisydiskapp.DaisyDisk'
+GATE_CUSTOM_ID = 'local.daisydisk.Custom'
+NEW_REQUIREMENT = 'identifier "local.daisydisk.Custom" and certificate leaf[subject.CN] = "Local CA"'
+
+
+def gate_fixture():
+    body = bytearray(b'junk')
+    body += TEMPLATE_A.encode()
+    body += TEMPLATE_B.encode()
+    body += GATE_STOCK_ID.encode() + b'\x00'
+    body += GATE_MAS_ID.encode() + b'\x00'
+    while len(body) % 4:
+        body += b'\x00'
+    body += struct.pack('<3I', 0xAA1A03E2, 0x94000000, 0x34000000)  # arm64 team branch
+    body += b'\x00' * 4
+    body += b'\xff\xd3\x84\xc0\x0f\x84'                            # intel team branch
+    return bytes(body)
+
+
+class HelperGateTests(unittest.TestCase):
+    def test_client_checks_are_retargeted(self):
+        fixture = gate_fixture()
+        patched, counts = retarget_helper_client_checks(
+            bytearray(fixture), [TEMPLATE_A.encode(), TEMPLATE_B.encode()],
+            NEW_REQUIREMENT.encode(), [GATE_STOCK_ID.encode(), GATE_MAS_ID.encode()],
+            GATE_CUSTOM_ID.encode())
+        self.assertEqual(counts, {'template_0': 1, 'template_1': 1,
+                                  'client_id_' + GATE_STOCK_ID: 1,
+                                  'client_id_' + GATE_MAS_ID: 1,
+                                  'team_branches_removed': 2})
+        for template in (TEMPLATE_A, TEMPLATE_B):
+            start = fixture.index(template.encode())
+            expected = NEW_REQUIREMENT.encode() + b' ' * (len(template) - len(NEW_REQUIREMENT))
+            self.assertEqual(patched[start:start + len(template)], expected)
+        self.assertNotIn(GATE_STOCK_ID.encode(), patched)
+        self.assertIn(GATE_CUSTOM_ID.encode() + b'\x00' + b'\x00' * 14, patched)
+        arm_site = fixture.index(struct.pack('<3I', 0xAA1A03E2, 0x94000000, 0x34000000))
+        self.assertEqual(struct.unpack_from('<I', patched, arm_site + 8)[0], 0xD503201F)
+        x86_site = fixture.index(b'\xff\xd3\x84\xc0\x0f\x84')
+        self.assertEqual(patched[x86_site + 2:x86_site + 8], b'\x90' * 6)
+
+    def test_gate_refuses_missing_or_ambiguous_layouts(self):
+        with self.assertRaisesRegex(ValueError, 'not found'):
+            retarget_helper_client_checks(bytearray(b''), [TEMPLATE_A.encode()],
+                                          NEW_REQUIREMENT.encode(),
+                                          [GATE_STOCK_ID.encode()], GATE_CUSTOM_ID.encode())
+        doubled = bytearray(gate_fixture())
+        doubled += struct.pack('<3I', 0xAA1A03E2, 0x94000000, 0x34000000)
+        with self.assertRaisesRegex(ValueError, 'arm64 team-identifier'):
+            retarget_helper_client_checks(doubled, [TEMPLATE_A.encode(), TEMPLATE_B.encode()],
+                                          NEW_REQUIREMENT.encode(),
+                                          [GATE_STOCK_ID.encode(), GATE_MAS_ID.encode()],
+                                          GATE_CUSTOM_ID.encode())
+
+    def test_gate_refuses_long_replacement(self):
+        long_requirement = NEW_REQUIREMENT + ' and ' + 'x' * 200
+        with self.assertRaisesRegex(ValueError, 'does not fit'):
+            retarget_helper_client_checks(bytearray(gate_fixture()),
+                                          [TEMPLATE_A.encode(), TEMPLATE_B.encode()],
+                                          long_requirement.encode(),
+                                          [GATE_STOCK_ID.encode(), GATE_MAS_ID.encode()],
+                                          GATE_CUSTOM_ID.encode())
 
 
 if __name__ == '__main__':
