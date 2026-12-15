@@ -2,7 +2,8 @@ import struct
 import unittest
 
 from macho import (add_library, arm_branch_delta, patch_fifo, patch_signature_check,
-                   repack_helper, retarget_helper_client_checks)
+                   remove_team_identifier_branch, replace_requirement_templates, repack_helper,
+                   retarget_helper_client_checks)
 
 LABEL = b'com.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
 CUSTOM_LABEL = b'dev.daisydiskapp.DaisyDiskStandAlone.AdminHelper'
@@ -233,9 +234,9 @@ def gate_fixture():
     body += GATE_MAS_ID.encode() + b'\x00'
     while len(body) % 4:
         body += b'\x00'
-    body += struct.pack('<3I', 0xAA1A03E2, 0x94000000, 0x34000000)  # arm64 team branch
+    body += struct.pack('<4I', 0xAA0003FB, 0xAA1A03E2, 0x94000000, 0x34000000)  # arm64 team branch
     body += b'\x00' * 4
-    body += b'\xff\xd3\x84\xc0\x0f\x84'                            # intel team branch
+    body += b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74\x41'                 # intel team branch
     return bytes(body)
 
 
@@ -256,18 +257,17 @@ class HelperGateTests(unittest.TestCase):
             self.assertEqual(patched[start:start + len(template)], expected)
         self.assertNotIn(GATE_STOCK_ID.encode(), patched)
         self.assertIn(GATE_CUSTOM_ID.encode() + b'\x00' + b'\x00' * 14, patched)
-        arm_site = fixture.index(struct.pack('<3I', 0xAA1A03E2, 0x94000000, 0x34000000))
+        arm_site = fixture.index(struct.pack('<2I', 0xAA1A03E2, 0x94000000))
         self.assertEqual(struct.unpack_from('<I', patched, arm_site + 8)[0], 0xD503201F)
-        x86_site = fixture.index(b'\xff\xd3\x84\xc0\x0f\x84')
-        self.assertEqual(patched[x86_site + 2:x86_site + 8], b'\x90' * 6)
-
+        x86_site = fixture.index(b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74')
+        self.assertEqual(patched[x86_site + 7:x86_site + 9], b'\x90' * 2)
     def test_gate_refuses_missing_or_ambiguous_layouts(self):
         with self.assertRaisesRegex(ValueError, 'not found'):
             retarget_helper_client_checks(bytearray(b''), [TEMPLATE_A.encode()],
                                           NEW_REQUIREMENT.encode(),
                                           [GATE_STOCK_ID.encode()], GATE_CUSTOM_ID.encode())
         doubled = bytearray(gate_fixture())
-        doubled += struct.pack('<3I', 0xAA1A03E2, 0x94000000, 0x34000000)
+        doubled += struct.pack('<4I', 0xAA0003FB, 0xAA1A03E2, 0x94000000, 0x34000000)
         with self.assertRaisesRegex(ValueError, 'arm64 team-identifier'):
             retarget_helper_client_checks(doubled, [TEMPLATE_A.encode(), TEMPLATE_B.encode()],
                                           NEW_REQUIREMENT.encode(),
@@ -282,6 +282,43 @@ class HelperGateTests(unittest.TestCase):
                                           long_requirement.encode(),
                                           [GATE_STOCK_ID.encode(), GATE_MAS_ID.encode()],
                                           GATE_CUSTOM_ID.encode())
+
+
+class AppGateTests(unittest.TestCase):
+    def test_app_templates_keep_placeholder_and_team_branch_is_removed(self):
+        app_requirement = 'identifier "%@" and certificate leaf[subject.CN] = "Local CA"'
+        body = bytearray(b'junk')
+        body += TEMPLATE_A.encode()
+        body += TEMPLATE_B.encode()
+        while len(body) % 4:
+            body += b'\x00'
+        body += struct.pack('<4I', 0xAA0003FB, 0xAA1A03E2, 0x94000000, 0x34000000)
+        binary, counts = replace_requirement_templates(
+            bytes(body), [TEMPLATE_A.encode(), TEMPLATE_B.encode()], app_requirement.encode())
+        self.assertEqual(counts, {'template_0': 1, 'template_1': 1})
+        for template in (TEMPLATE_A, TEMPLATE_B):
+            start = body.index(template.encode())
+            expected = app_requirement.encode() + b' ' * (len(template) - len(app_requirement))
+            self.assertEqual(binary[start:start + len(template)], expected)
+        check = bytearray(binary)
+        self.assertEqual(remove_team_identifier_branch(check, 'arm64'), 1)
+        self.assertEqual(struct.unpack_from('<I', check, len(body) - 4)[0], 0xD503201F)
+
+    def test_intel_team_branch_is_removed(self):
+        body = bytearray(b'junk')
+        body += b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74' + b'\x41'
+        self.assertEqual(remove_team_identifier_branch(body, 'x86_64'), 1)
+        self.assertEqual(body[11:13], b'\x90\x90')
+
+    def test_wrong_architecture_finds_nothing(self):
+        body = bytearray(b'junk')
+        body += b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74\x41'
+        with self.assertRaisesRegex(ValueError, 'arm64 team-identifier'):
+            remove_team_identifier_branch(body, 'arm64')
+        arm_body = bytearray(b'junk')
+        arm_body += struct.pack('<4I', 0xAA0003FB, 0xAA1A03E2, 0x94000000, 0x34000000)
+        with self.assertRaisesRegex(ValueError, 'intel team-identifier'):
+            remove_team_identifier_branch(arm_body, 'x86_64')
 
 
 if __name__ == '__main__':

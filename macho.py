@@ -250,7 +250,7 @@ def retarget_helper_client_checks(binary, templates, replacement, stock_ids, cus
         count = binary.count(old)
         if count == 0:
             raise ValueError('requirement template not found in the helper')
-        binary = binary.replace(old, new)
+        binary[:] = bytes(binary).replace(old, new)
         counts[f'template_{index}'] = count
     for old_id in stock_ids:
         old = old_id + b'\0'
@@ -258,25 +258,65 @@ def retarget_helper_client_checks(binary, templates, replacement, stock_ids, cus
         count = binary.count(old)
         if count == 0:
             raise ValueError(f'expected client identifier {old_id!r} not found')
-        binary = binary.replace(old, new)
+        binary[:] = bytes(binary).replace(old, new)
         counts[f'client_id_{old_id.decode()}'] = count
-    # arm64: mov x2, x26; bl <isEqualToString stub>; cbz w0, <team-mismatch>
-    arm_sites = []
-    for match in re.finditer(re.escape(struct.pack('<I', 0xAA1A03E2)), binary):
-        offset = match.start()
-        second, third = struct.unpack_from('<2I', binary, offset + 4)
-        if ((second & 0xFC000000) == 0x94000000
-                and (third & 0xFFE0001F) == 0x34000000):
-            arm_sites.append(offset)
-    if len(arm_sites) != 1:
-        raise ValueError(f'expected one arm64 team-identifier branch, found {len(arm_sites)}')
-    struct.pack_into('<I', binary, arm_sites[0] + 8, 0xD503201F)  # nop
-    # x86_64: mov rdx,r14; callq *%rbx; test %al,%al; je <team-mismatch>
-    x86_sites = [match.start() for match in re.finditer(rb'\x4c\x89\xf2\xff\xd3\x84\xc0\x74', binary)]
-    if len(x86_sites) != 1:
-        raise ValueError(f'expected one intel team-identifier branch, found {len(x86_sites)}')
-    binary[x86_sites[0] + 7:x86_sites[0] + 9] = b'\x90' * 2
-    counts['team_branches_removed'] = 2
+    counts['team_branches_removed'] = (remove_team_identifier_branch(binary, 'arm64')
+                                       + remove_team_identifier_branch(binary, 'x86_64'))
+    return bytes(binary), counts
+
+
+def remove_team_identifier_branch(binary, architecture):
+    """Remove the client team-identifier comparison from the SDK validation.
+
+    The licensing SDK's code validation requires the checked code's team
+    identifier to equal the configured one. A self-signed build reports no
+    team identifier, so the comparison can never pass; the requirement and
+    bundle-identifier checks still bind the code to the local identity.
+    Returns 1 when the single expected branch was removed.
+    """
+    if architecture == 'arm64':
+        # mov x27, x0; mov x2, x26; bl <isEqualToString stub>; cbz w0, <mismatch>
+        # (the [self teamID] result feeding the comparison; a plain enumeration
+        # loop shares the tail of this sequence, so the leading mov pins it)
+        sites = []
+        prefix = struct.pack('<2I', 0xAA0003FB, 0xAA1A03E2)
+        for match in re.finditer(re.escape(prefix), binary):
+            offset = match.start()
+            second, third = struct.unpack_from('<2I', binary, offset + 8)
+            if ((second & 0xFC000000) == 0x94000000
+                    and (third & 0xFFE0001F) == 0x34000000):
+                sites.append(offset)
+        if len(sites) != 1:
+            raise ValueError(f'expected one arm64 team-identifier branch, found {len(sites)}')
+        struct.pack_into('<I', binary, sites[0] + 12, 0xD503201F)  # nop
+        return 1
+    # mov rdx,r14; callq *%rbx; test %al,%al; je <team-mismatch>
+    sites = [match.start() for match in re.finditer(rb'\x4c\x89\xf2\xff\xd3\x84\xc0\x74', bytes(binary))]
+    if len(sites) != 1:
+        raise ValueError(f'expected one intel team-identifier branch, found {len(sites)}')
+    binary[sites[0] + 7:sites[0] + 9] = b'\x90' * 2
+    return 1
+
+
+def replace_requirement_templates(binary, templates, replacement):
+    """Rewrite vendor requirement templates in place, whitespace-padded.
+
+    The replacement may keep "%@" placeholders, so one template keeps
+    serving both the app's own validation and the helper validation with
+    different identifiers. Byte lengths are preserved. Returns the new
+    bytes and a dict of replacement counts.
+    """
+    binary = bytearray(binary)
+    counts = {}
+    for index, old in enumerate(templates):
+        if len(replacement) > len(old):
+            raise ValueError('replacement requirement does not fit the template')
+        new = replacement + b' ' * (len(old) - len(replacement))
+        count = binary.count(old)
+        if count == 0:
+            raise ValueError('requirement template not found')
+        binary[:] = binary.replace(old, new)
+        counts[f'template_{index}'] = count
     return bytes(binary), counts
 
 

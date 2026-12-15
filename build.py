@@ -11,8 +11,8 @@ import shutil
 import subprocess
 import tempfile
 
-from macho import (add_library, patch_fifo, patch_signature_check, repack_helper,
-                   retarget_helper_client_checks)
+from macho import (add_library, patch_fifo, patch_signature_check, remove_team_identifier_branch,
+                   replace_requirement_templates, repack_helper, retarget_helper_client_checks)
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path('/Applications/DaisyDisk.app')
@@ -50,6 +50,12 @@ IDENTITY = 'DaisyDisk Local Signing'
 CLIENT_REQUIREMENT = f'identifier {CUSTOM_ID} and certificate leaf[subject.CN] = "{IDENTITY}"'
 CLIENT_REQUIREMENT_QUOTED = f'identifier "{CUSTOM_ID}" and certificate leaf[subject.CN] = "{IDENTITY}"'
 HELPER_REQUIREMENT = f'identifier {CUSTOM_HELPER} and certificate leaf[subject.CN] = "{IDENTITY}"'
+# The app runs the same licensing SDK as the helper: it re-validates the
+# installed helper at run time against an Apple-anchored template, the
+# helper's team identifier, and its bundle identifier. The template keeps
+# its "%@" placeholder so one rewrite serves both the app's own validation
+# and the helper validation with their different identifiers.
+APP_REQUIREMENT_REPLACEMENT = f'identifier "%@" and certificate leaf[subject.CN] = "{IDENTITY}"'
 LIBRARY_NAME = 'DaisyDiskLocal.dylib'
 LIBRARY_PATH = f'@executable_path/../Frameworks/{LIBRARY_NAME}'
 BUILD_GUIDE = ROOT / 'README.md'
@@ -90,6 +96,7 @@ def patch_executable(executable, work, architectures, require_fifo):
     patched_slices = []
     fifo_status = {}
     signature_status = {}
+    template_status = {}
     for arch in architectures:
         thin = work / f'DaisyDisk-{arch}'
         if len(architectures) == 1:
@@ -110,6 +117,21 @@ def patch_executable(executable, work, architectures, require_fifo):
         if not patch_signature_check(binary, text, arch):
             raise SystemExit(f'{arch}: unrecognized startup signature-check layout')
         signature_status[arch] = True
+        # The same SDK re-validates the installed helper at run time against
+        # the Apple-anchored templates and a team-identifier comparison that
+        # no local build or helper can satisfy. Rebind the templates to the
+        # local identity and drop the team comparison.
+        patched, template_counts = replace_requirement_templates(
+            bytes(binary), [template.encode() for template in VENDOR_REQUIREMENT_TEMPLATES],
+            APP_REQUIREMENT_REPLACEMENT.encode())
+        if set(template_counts.values()) != {1}:
+            raise SystemExit(f'{arch}: unfamiliar requirement-template layout: {template_counts}')
+        binary = bytearray(patched)
+        template_status[arch] = dict(template_counts)
+        try:
+            template_status[arch]['team_check_removed'] = remove_team_identifier_branch(binary, arch)
+        except ValueError as error:
+            raise SystemExit(f'{arch}: {error}') from None
         thin.write_bytes(binary)
         patched_slices.append(thin)
     if len(patched_slices) == 1:
@@ -117,7 +139,7 @@ def patch_executable(executable, work, architectures, require_fifo):
     else:
         run('xcrun', 'lipo', '-create', *patched_slices, '-output', executable)
     executable.chmod(0o755)
-    return fifo_status, signature_status
+    return fifo_status, signature_status, template_status
 
 
 def check_requirement(code, requirement, description):
@@ -193,7 +215,7 @@ def build(app, work, source, require_fifo, ad_hoc):
         '-Wno-unused-parameter', '-framework', 'Cocoa', '-framework', 'QuartzCore',
         '-weak_framework', 'UniformTypeIdentifiers', '-install_name', LIBRARY_PATH,
         ROOT / 'native/DaisyDiskLocal.m', ROOT / 'native/Reports.m', '-o', library)
-    fifo_status, signature_status = patch_executable(executable, work, architectures, require_fifo)
+    fifo_status, signature_status, template_status = patch_executable(executable, work, architectures, require_fifo)
 
     admin_helper = wire_admin_helper(contents, architectures, ad_hoc)
     info.update(CFBundleIdentifier=CUSTOM_ID, CFBundleDisplayName=APP_NAME,
@@ -234,7 +256,7 @@ def build(app, work, source, require_fifo, ad_hoc):
     return {'source': str(source), 'source_sha256': digest,
             'version': info['CFBundleShortVersionString'], 'architectures': architectures,
             'signing': 'ad hoc' if ad_hoc else IDENTITY, 'named_pipe_fix': fifo_status,
-            'signature_check': signature_status,
+            'signature_check': signature_status, 'requirement_templates': template_status,
             'admin_helper': admin_helper, 'ui_hooks': checks}
 
 
