@@ -226,6 +226,62 @@ def patch_signature_check(binary, text, architecture):
     return True
 
 
+def _slices(binary):
+    """(file_offset, size, image_base) for each slice of a fat or thin binary."""
+    magic, = struct.unpack_from('>I', binary, 0)
+    if magic in (0xCAFEBABE, 0xCAFEBABF):
+        count, = struct.unpack_from('>I', binary, 4)
+        entry = 32 if magic == 0xCAFEBABF else 20
+        fmt = '>IIQQII' if magic == 0xCAFEBABF else '>IIIII'
+        result = []
+        for index in range(count):
+            fields = struct.unpack_from(fmt, binary, 8 + index * entry)
+            offset, size = fields[2], fields[3]
+            result.append((offset, size, image_base(binary[offset:offset + size])))
+        return result
+    return [(0, len(binary), image_base(binary))]
+
+
+CFSTRING_FLAGS = 0x7C8  # constant CFString with inline isa-less layout: flags, ptr, length
+
+
+def _patch_cfstring_length(binary, occurrence, old_length, new_length):
+    """Fix the length field of the constant CFString that points at a string.
+
+    The vendor's bundle-identifier constants are __cfstring objects carrying
+    a fixed character count. Replacing the bytes with a shorter padded string
+    leaves that count at the original value, so the SDK's NSString has
+    trailing NUL characters and isEqualToString: against the signed
+    identifier fails. x86_64 stores a plain pointer; arm64 stores a chained
+    fixup pointer whose low 36 bits are the target (the upper bits are chained
+    fixup metadata). Returns the number of CFString structs updated.
+    """
+    patched = 0
+    flags = struct.pack('<Q', CFSTRING_FLAGS)
+    for offset, size, base in _slices(binary):
+        if not offset <= occurrence < offset + size:
+            continue
+        va = base + (occurrence - offset)
+        link_offset = (va - base) & 0xFFFFFFFFF
+        cursor = offset
+        while True:
+            found = binary.find(flags, cursor, offset + size)
+            if found < 0:
+                break
+            cursor = found + 1
+            if found + 24 > offset + size:
+                continue
+            pointer, length = struct.unpack_from('<QQ', binary, found + 8)
+            if length != old_length:
+                continue
+            # plain pointer, or arm64 chained fixup whose target is an offset
+            # from the image base in the low 36 bits
+            if pointer == va or (pointer & 0xFFFFFFFFF) == link_offset:
+                struct.pack_into('<Q', binary, found + 16, new_length)
+                patched += 1
+    return patched
+
+
 def retarget_helper_client_checks(binary, templates, replacement, stock_ids, custom_id):
     """Retarget the helper's runtime client validation at the local build.
 
@@ -235,11 +291,12 @@ def retarget_helper_client_checks(binary, templates, replacement, stock_ids, cus
     identifier and bundle identifier, all belonging to the vendor. Rebind
     every check to the local identity: the templates become a constant
     certificate-anchored requirement (whitespace-padded to preserve byte
-    lengths), the expected bundle identifiers are rewritten in place, and
-    the team-identifier branch is removed (a self-signed build has no team
-    id; the requirement and bundle-id checks still bind the client). The
-    check stays on; it just trusts the local signing identity instead of
-    Software Ambience's. Returns the new bytes and a dict of counts.
+    lengths), the expected bundle identifiers are rewritten in place along
+    with the character count of their CFString constants, and the
+    team-identifier branch is removed (a self-signed build has no team id;
+    the requirement and bundle-id checks still bind the client). The check
+    stays on; it just trusts the local signing identity instead of Software
+    Ambience's. Returns the new bytes and a dict of counts.
     """
     binary = bytearray(binary)
     counts = {}
@@ -255,11 +312,24 @@ def retarget_helper_client_checks(binary, templates, replacement, stock_ids, cus
     for old_id in stock_ids:
         old = old_id + b'\0'
         new = custom_id + b'\0' + b'\0' * (len(old) - len(custom_id) - 1)
-        count = binary.count(old)
-        if count == 0:
+        occurrences = []
+        cursor = 0
+        while True:
+            found = binary.find(old, cursor)
+            if found < 0:
+                break
+            occurrences.append(found)
+            cursor = found + 1
+        if not occurrences:
             raise ValueError(f'expected client identifier {old_id!r} not found')
         binary[:] = bytes(binary).replace(old, new)
-        counts[f'client_id_{old_id.decode()}'] = count
+        fixed = sum(_patch_cfstring_length(binary, found, len(old_id), len(custom_id))
+                    for found in occurrences)
+        if fixed != len(occurrences):
+            raise ValueError(f'expected one CFString per identifier occurrence for '
+                             f'{old_id!r}, updated {fixed} of {len(occurrences)}')
+        counts[f'client_id_{old_id.decode()}'] = len(occurrences)
+        counts[f'cfstring_length_{old_id.decode()}'] = fixed
     counts['team_branches_removed'] = (remove_team_identifier_branch(binary, 'arm64')
                                        + remove_team_identifier_branch(binary, 'x86_64'))
     return bytes(binary), counts

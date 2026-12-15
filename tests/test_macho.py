@@ -226,41 +226,60 @@ GATE_CUSTOM_ID = 'local.daisydisk.Custom'
 NEW_REQUIREMENT = 'identifier "local.daisydisk.Custom" and certificate leaf[subject.CN] = "Local CA"'
 
 
-def gate_fixture():
-    body = bytearray(b'junk')
+def gate_fixture(chained=False):
+    """A thin Mach-O-like fixture with the two identifier constants and
+    their CFString structs, followed by the arm64 and intel team branches."""
+    body = bytearray()
     body += TEMPLATE_A.encode()
     body += TEMPLATE_B.encode()
+    stock = len(body)
     body += GATE_STOCK_ID.encode() + b'\x00'
+    mas = len(body)
     body += GATE_MAS_ID.encode() + b'\x00'
+    for offset, length in ((stock, len(GATE_STOCK_ID)), (mas, len(GATE_MAS_ID))):
+        va = 0x300 + offset  # thin_executable vmaddr is 0, body starts at 0x300
+        encoded = (0x2000000000000000 | (va & 0xFFFFFFFFF)) if chained else va
+        body += struct.pack('<QQQ', 0x7C8, encoded, length)
     while len(body) % 4:
         body += b'\x00'
     body += struct.pack('<4I', 0xAA0003FB, 0xAA1A03E2, 0x94000000, 0x34000000)  # arm64 team branch
     body += b'\x00' * 4
     body += b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74\x41'                 # intel team branch
-    return bytes(body)
+    return bytes(thin_executable(body=bytes(body)))
 
 
 class HelperGateTests(unittest.TestCase):
     def test_client_checks_are_retargeted(self):
-        fixture = gate_fixture()
-        patched, counts = retarget_helper_client_checks(
-            bytearray(fixture), [TEMPLATE_A.encode(), TEMPLATE_B.encode()],
-            NEW_REQUIREMENT.encode(), [GATE_STOCK_ID.encode(), GATE_MAS_ID.encode()],
-            GATE_CUSTOM_ID.encode())
-        self.assertEqual(counts, {'template_0': 1, 'template_1': 1,
-                                  'client_id_' + GATE_STOCK_ID: 1,
-                                  'client_id_' + GATE_MAS_ID: 1,
-                                  'team_branches_removed': 2})
-        for template in (TEMPLATE_A, TEMPLATE_B):
-            start = fixture.index(template.encode())
-            expected = NEW_REQUIREMENT.encode() + b' ' * (len(template) - len(NEW_REQUIREMENT))
-            self.assertEqual(patched[start:start + len(template)], expected)
-        self.assertNotIn(GATE_STOCK_ID.encode(), patched)
-        self.assertIn(GATE_CUSTOM_ID.encode() + b'\x00' + b'\x00' * 14, patched)
-        arm_site = fixture.index(struct.pack('<2I', 0xAA1A03E2, 0x94000000))
-        self.assertEqual(struct.unpack_from('<I', patched, arm_site + 8)[0], 0xD503201F)
-        x86_site = fixture.index(b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74')
-        self.assertEqual(patched[x86_site + 7:x86_site + 9], b'\x90' * 2)
+        for chained in (False, True):
+            with self.subTest(chained=chained):
+                fixture = gate_fixture(chained)
+                patched, counts = retarget_helper_client_checks(
+                    bytearray(fixture), [TEMPLATE_A.encode(), TEMPLATE_B.encode()],
+                    NEW_REQUIREMENT.encode(), [GATE_STOCK_ID.encode(), GATE_MAS_ID.encode()],
+                    GATE_CUSTOM_ID.encode())
+                self.assertEqual(counts, {'template_0': 1, 'template_1': 1,
+                                          'client_id_' + GATE_STOCK_ID: 1,
+                                          'client_id_' + GATE_MAS_ID: 1,
+                                          'cfstring_length_' + GATE_STOCK_ID: 1,
+                                          'cfstring_length_' + GATE_MAS_ID: 1,
+                                          'team_branches_removed': 2})
+                for template in (TEMPLATE_A, TEMPLATE_B):
+                    start = fixture.index(template.encode())
+                    expected = NEW_REQUIREMENT.encode() + b' ' * (len(template) - len(NEW_REQUIREMENT))
+                    self.assertEqual(patched[start:start + len(template)], expected)
+                self.assertNotIn(GATE_STOCK_ID.encode(), patched)
+                self.assertIn(GATE_CUSTOM_ID.encode() + b'\x00' + b'\x00' * 14, patched)
+                # CFString lengths now match the replacement identifier
+                flag = struct.pack('<Q', 0x7C8)
+                structs = [i for i in range(len(fixture)) if fixture.startswith(flag, i)]
+                self.assertEqual(len(structs), 2)
+                for start in structs:
+                    self.assertEqual(struct.unpack_from('<Q', patched, start + 16)[0],
+                                     len(GATE_CUSTOM_ID))
+                arm_site = fixture.index(struct.pack('<2I', 0xAA1A03E2, 0x94000000))
+                self.assertEqual(struct.unpack_from('<I', patched, arm_site + 8)[0], 0xD503201F)
+                x86_site = fixture.index(b'\x4c\x89\xf2\xff\xd3\x84\xc0\x74')
+                self.assertEqual(patched[x86_site + 7:x86_site + 9], b'\x90' * 2)
     def test_gate_refuses_missing_or_ambiguous_layouts(self):
         with self.assertRaisesRegex(ValueError, 'not found'):
             retarget_helper_client_checks(bytearray(b''), [TEMPLATE_A.encode()],

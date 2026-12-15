@@ -50,6 +50,12 @@ IDENTITY = 'DaisyDisk Local Signing'
 CLIENT_REQUIREMENT = f'identifier {CUSTOM_ID} and certificate leaf[subject.CN] = "{IDENTITY}"'
 CLIENT_REQUIREMENT_QUOTED = f'identifier "{CUSTOM_ID}" and certificate leaf[subject.CN] = "{IDENTITY}"'
 HELPER_REQUIREMENT = f'identifier {CUSTOM_HELPER} and certificate leaf[subject.CN] = "{IDENTITY}"'
+# The helper validates the connecting app AND itself through the same
+# templates. The helper's expected-bundle-id strings are NUL-padded in
+# place (the SDK reads them with the original 36-byte length), so the
+# rewritten template must use an UNQUOTED identifier: the padding then
+# parses as trailing whitespace instead of corrupting the identifier.
+HELPER_REQUIREMENT_TEMPLATE = f'identifier %@ and certificate leaf[subject.CN] = "{IDENTITY}"'
 # The app runs the same licensing SDK as the helper: it re-validates the
 # installed helper at run time against an Apple-anchored template, the
 # helper's team identifier, and its bundle identifier. The template keeps
@@ -181,7 +187,7 @@ def wire_admin_helper(contents, architectures, ad_hoc):
         raise SystemExit(f'Unfamiliar helper layout, nothing installed: {counts}')
     patched, gate_counts = retarget_helper_client_checks(
         patched, [template.encode() for template in VENDOR_REQUIREMENT_TEMPLATES],
-        CLIENT_REQUIREMENT_QUOTED.encode(), (SOURCE_ID.encode(), MAS_ID.encode()),
+        HELPER_REQUIREMENT_TEMPLATE.encode(), (SOURCE_ID.encode(), MAS_ID.encode()),
         CUSTOM_ID.encode())
     helper.write_bytes(patched)
     custom = helper.with_name(CUSTOM_HELPER)
