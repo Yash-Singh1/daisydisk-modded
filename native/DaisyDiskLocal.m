@@ -269,8 +269,35 @@ static NSDictionary<NSString *, NSNumber *> *DDCapabilities(void) {
              @"window_sizing": @(resize), @"report_export": @(export)};
 }
 
+static void DDNoopUpdateCheckBare(id object, SEL selector) { }
+static void DDNoopUpdateCheckSender(id object, SEL selector, id sender) { }
+
+// The custom build drops the vendor appcast URL from Info.plist, so Sparkle
+// cannot (and should not) update itself. A leftover automatic-check
+// preference makes Sparkle's background timer call -[SUUpdater feedURL],
+// which raises when no feed URL exists. Normalize the preference and make
+// the update entry points inert.
+static void DDDisableSparkleUpdates(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:@"SUEnableAutomaticChecks"]) {
+        [defaults setBool:NO forKey:@"SUEnableAutomaticChecks"];
+    }
+    if ([defaults boolForKey:@"SUAutomaticallyUpdate"]) {
+        [defaults setBool:NO forKey:@"SUAutomaticallyUpdate"];
+    }
+    Class updater = objc_getClass("SUUpdater");
+    if (!updater) return;
+    Method background = class_getInstanceMethod(updater, NSSelectorFromString(@"checkForUpdatesInBackground"));
+    if (background) method_setImplementation(background, (IMP)DDNoopUpdateCheckBare);
+    Method manual = class_getInstanceMethod(updater, NSSelectorFromString(@"checkForUpdates:"));
+    if (manual) method_setImplementation(manual, (IMP)DDNoopUpdateCheckSender);
+    Method driven = class_getInstanceMethod(updater, NSSelectorFromString(@"checkForUpdatesWithDriver:"));
+    if (driven) method_setImplementation(driven, (IMP)DDNoopUpdateCheckSender);
+}
+
 static void DDInstall(void) {
     if (commands) return;
+    DDDisableSparkleUpdates();
     NSDictionary<NSString *, NSNumber *> *available = DDCapabilities();
     commands = [DDLocalCommands new];
     if (available[@"sidebar_menu"].boolValue) {
@@ -326,6 +353,7 @@ static void DDInstall(void) {
 
 __attribute__((constructor)) static void DDLoad(void) {
     @autoreleasepool {
+        DDDisableSparkleUpdates();
         if ([NSProcessInfo.processInfo.arguments containsObject:@"--daisydisk-local-check"]) {
             NSDictionary *available = DDCapabilities();
             NSData *json = [NSJSONSerialization dataWithJSONObject:available options:0 error:NULL];

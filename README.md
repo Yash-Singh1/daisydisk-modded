@@ -75,6 +75,8 @@ The local build uses the Hardened Runtime with the library-validation exception 
 
 The vendor binary checks its own code signature at startup and exits when the check fails, and no local build can satisfy Apple-anchored requirements. The builder removes the one branch that makes that check fatal, on both architectures, so a locally signed copy can start. The check itself still runs; the registration window may still show a signature warning. The builder also strips the quarantine flag the source download carries, because Gatekeeper blocks a quarantined local build.
 
+The builder removes the vendor appcast URL from Info.plist so the custom app cannot update itself to the vendor release. Because Sparkle raises when it is asked to check for updates without a feed URL, the injected extension turns off the automatic-check preferences at launch and makes Sparkle's update entry points inert.
+
 ## Source layout
 
 | Path | Purpose |
