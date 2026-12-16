@@ -86,13 +86,10 @@ class MachOTests(unittest.TestCase):
                 code, start, file, directory, skip = intel_dispatch(near_directory)
                 text = (0, len(code))
                 self.assertTrue(patch_fifo(code, text, 'x86_64'))
-                self.assertEqual(code[start:start + 4], bytes.fromhex('83 f8 02 72'))
-                self.assertEqual(start + 5 + code[start + 4], file)
-                end = start + (11 if near_directory else 7)
-                width = 4 if near_directory else 1
-                self.assertEqual(end + int.from_bytes(code[end - width:end], 'little', signed=True),
-                                 directory)
-                self.assertEqual(file + struct.unpack_from('<i', code, file - 4)[0], skip)
+                self.assertEqual(code[start:start + 3], bytes.fromhex('83 f8 02'))
+                self.assertEqual(code[start + 3:start + 4], b't')
+                self.assertEqual(start + 5 + struct.unpack_from('<b', code, start + 4)[0], directory)
+                self.assertTrue(all(byte == 0x90 for byte in code[start + 5:file]))
                 self.assertFalse(patch_fifo(code, text, 'x86_64'))
 
     def test_arm_patch_preserves_original_branch_destinations(self):
@@ -110,10 +107,10 @@ class MachOTests(unittest.TestCase):
         code[skip:skip + 4] = bytes.fromhex('e0 03 18 aa')
 
         self.assertTrue(patch_fifo(code, (0, len(code)), 'arm64'))
-        cmp_dir, eq_dir, cmp_file, orr, ccmp, ne_skip = struct.unpack_from('<6I', code, start)
-        self.assertEqual((cmp_dir, cmp_file, orr, ccmp), (0x7100091F, 0x7100051F, 0x321F0108, 0x7A471904))
-        self.assertEqual(start + 4 + arm_branch_delta(eq_dir), directory)
-        self.assertEqual(start + 20 + arm_branch_delta(ne_skip), skip)
+        cmp_dir, beq_directory = struct.unpack_from('<2I', code, start)
+        self.assertEqual(cmp_dir, 0x7100091F)
+        self.assertEqual(start + 4 + arm_branch_delta(beq_directory), directory)
+        self.assertEqual(struct.unpack_from('<4I', code, start + 8), (0xD503201F,) * 4)
 
     def test_unknown_or_ambiguous_dispatch_stays_intact(self):
         fixture, *_ = intel_dispatch(False)

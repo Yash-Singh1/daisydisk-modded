@@ -10,7 +10,7 @@ Support ends at **DaisyDisk 4.34.5**. Build and report checks cover the standalo
 - **Copy the path under the pointer** with Ctrl+Shift+C, or right-click an item in the pie chart or sidebar and choose **Copy File Path**.
 - **Export and import reports** from the Local menu. Save a full scan on one Mac and browse it on another Mac running DaisyDisk Custom.
 - **Maximize the window** to fill the available screen space.
-- **Delete folders containing named pipes** in the Collector. It now removes the pipes along with the rest of the folder.
+- **Delete folders containing special files** in the Collector. Named pipes, sockets, and symlinks are removed along with the rest of the folder.
 
 ## Build for review
 
@@ -37,7 +37,7 @@ sh tests/run-native.sh
 
 The Python tests use synthetic Mach-O fixtures. The native test compiles the extension and checks report export data, import validation, path reconstruction, and byte counts. Both test commands work without a DaisyDisk installation.
 
-For a hands-on check, scan a disposable folder. Try the shortcuts from the chart and sidebar, export the scan while a subfolder is open, then import the file and browse back to the scan root. Check Collector deletion with a disposable directory containing a named pipe and a symlink. Confirm the pipe disappears with the directory and the symlink target survives.
+For a hands-on check, scan a disposable folder. Try the shortcuts from the chart and sidebar, export the scan while a subfolder is open, then import the file and browse back to the scan root. Check Collector deletion with a disposable directory containing a named pipe, a socket, and a symlink. Confirm they disappear with the directory and the symlink target survives.
 
 After installing a certificate-signed build, verify the admin helper wiring:
 

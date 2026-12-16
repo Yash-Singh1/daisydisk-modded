@@ -66,14 +66,18 @@ def x86_fifo_sites(code):
                 or code[directory:directory + 3] != b'\x48\x85\xdb'
                 or code[skip:skip + 2] != b'\x4c\x8b'):
             continue
-        # VNON (0) has already been rejected. Keep VREG (1) and VDIR (2)
-        # on their original branches. OR with 2 maps VLNK (5) and VFIFO (7)
-        # to 7, so both can fall through to the existing file branch.
-        opcode = directory_jump[:1 if len(directory_jump) == 2 else 2]
-        displacement = (directory - directory_end + 3).to_bytes(len(directory_jump) - len(opcode),
-                                                                'little', signed=True)
-        replacement = (b'\x83\xf8\x02\x72' + bytes([end - start - 5]) + opcode + displacement
-                       + b'\x83\xc8\x02\x83\xf8\x07\x0f\x85' + match[4])
+        # Route VDIR to the directory branch and every other vnode type
+        # (VREG, VLNK, VFIFO, VSOCK, ...) to the existing file branch. The
+        # vendor switch sent anything except VREG/VLNK/VFIFO to the skip
+        # branch, which left sockets and other special files behind so their
+        # parent directories could not be removed.
+        displacement = directory - (start + 5)  # je rel8 at start+3, next ip start+5
+        if not -128 <= displacement <= 127:
+            continue
+        replacement = (b'\x83\xf8\x02' + bytes([0x74, displacement & 0xFF])
+                       + b'\x90' * (end - start - 5))
+        if len(replacement) != end - start:
+            continue
         yield start, replacement
 
 
@@ -100,10 +104,14 @@ def arm_fifo_sites(code):
                 or code[directory:directory + 4] != bytes.fromhex('f5 03 16 aa')
                 or code[skip:skip + 4] != bytes.fromhex('e0 03 18 aa')):
             continue
-        # Compare VDIR and branch, then test VREG or (type | 2) == VFIFO.
-        # CCMP leaves Z set for VREG and computes the comparison otherwise.
-        yield start, struct.pack('<6I', cmp_dir, eq_dir + (2 << 5), cmp_reg,
-                                 0x321f0108, 0x7a471904, ne_skip)
+        # Route VDIR to the directory branch and every other vnode type
+        # (VREG, VLNK, VFIFO, VSOCK, ...) to the existing file branch.
+        if (directory - (start + 4)) % 4:
+            continue
+        displacement = ((directory - (start + 4)) // 4) & 0x7FFFF
+        beq_directory = 0x54000000 | (displacement << 5)
+        yield start, struct.pack('<6I', cmp_dir, beq_directory,
+                                 0xD503201F, 0xD503201F, 0xD503201F, 0xD503201F)
 
 
 def patch_fifo(binary, text, architecture):
