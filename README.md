@@ -77,6 +77,8 @@ The vendor binary checks its own code signature at startup and exits when the ch
 
 The builder removes the vendor appcast URL from Info.plist so the custom app cannot update itself to the vendor release. Because Sparkle raises when it is asked to check for updates without a feed URL, the injected extension turns off the automatic-check preferences at launch and makes Sparkle's update entry points inert.
 
+The custom extension also queues pie-chart folder selections made while the current source is counting down or deleting. The vendor navigation path releases the old scan tree on the main thread; replaying the click only after the deletion finishes avoids the multi-minute freeze.
+
 ## Source layout
 
 | Path | Purpose |
