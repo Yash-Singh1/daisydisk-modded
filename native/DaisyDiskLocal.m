@@ -296,56 +296,28 @@ static void DDDisableSparkleUpdates(void) {
 }
 
 
-// Selecting a folder in the pie chart while a deletion is in its final
-// seconds lets the navigation path release the old, very large scan tree
-// (Item graph) on the main thread right as the deletion completion swaps
-// the model. Freeing millions of Item objects recursively stalls the UI
-// for minutes. While the source is counting down or deleting, queue the
-// click and replay it once the deletion has finished.
-static IMP DDOriginalExpandItem = NULL;
-static NSInteger DDPendingExpandToken = 0;
+// The previous directoryToMoveTo held by a ClickItemVisitor can be a huge
+// Item subtree that a deletion has just detached from the model. The vendor
+// reset method releases it synchronously on the main thread, recursively
+// freeing millions of Item objects. Keep a temporary strong reference and
+// let it go on a background queue so navigation stays responsive during
+// countdowns and deletions.
+static IMP DDOriginalVisitorReset = NULL;
 
-static BOOL DDDeletionInProgress(id reportController) {
-    id source = nil;
+static void DDResetVisitor(id self, SEL selector) {
+    if (!DDOriginalVisitorReset) return;
+    id previous = nil;
     @try {
-        source = [reportController valueForKey:@"sourceController"];
+        previous = [self valueForKey:@"directoryToMoveTo"];
     } @catch (__unused NSException *exception) {
-        return NO;
+        previous = nil;
     }
-    if (!source) return NO;
-    for (NSString *name in @[@"isDeleting", @"isCountingDown"]) {
-        SEL selector = NSSelectorFromString(name);
-        if (![source respondsToSelector:selector]) continue;
-        if (((BOOL (*)(id, SEL))objc_msgSend)(source, selector)) return YES;
+    ((void (*)(id, SEL))DDOriginalVisitorReset)(self, selector);
+    if (previous) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            (void)previous;
+        });
     }
-    return NO;
-}
-
-static void DDRetryExpandItem(id controller, id item, id sender, NSInteger token, NSInteger attempts) {
-    if (token != DDPendingExpandToken || !DDOriginalExpandItem) return;
-    if (!DDDeletionInProgress(controller)) {
-        ((void (*)(id, SEL, id, id))DDOriginalExpandItem)(
-            controller, NSSelectorFromString(@"expandItemDependingOnType:sender:"), item, sender);
-        return;
-    }
-    if (attempts <= 0) return;  // rather than trigger the teardown much later
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        DDRetryExpandItem(controller, item, sender, token, attempts - 1);
-    });
-}
-
-static void DDExpandItemDeferred(id self, SEL selector, id item, id sender) {
-    if (!DDOriginalExpandItem) return;
-    if (!DDDeletionInProgress(self)) {
-        ((void (*)(id, SEL, id, id))DDOriginalExpandItem)(self, selector, item, sender);
-        return;
-    }
-    NSInteger token = ++DDPendingExpandToken;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        DDRetryExpandItem(self, item, sender, token, 240);
-    });
 }
 
 static void DDInstall(void) {
@@ -359,11 +331,9 @@ static void DDInstall(void) {
     if (available[@"pie_menu"].boolValue) {
         originalPieMenu = (void *)DDReplace(@"TreePieView", @selector(menuForEvent:), "@@:@", (IMP)DDPieMenu);
     }
-    if (DDMethod(@"ReportPageController", NSSelectorFromString(@"expandItemDependingOnType:sender:"),
-                 "v32@0:8@16@24")) {
-        DDOriginalExpandItem = DDReplace(@"ReportPageController",
-                                         NSSelectorFromString(@"expandItemDependingOnType:sender:"),
-                                         "v32@0:8@16@24", (IMP)DDExpandItemDeferred);
+    if (DDMethod(@"ClickItemVisitor", NSSelectorFromString(@"reset"), "v16@0:8")) {
+        DDOriginalVisitorReset = DDReplace(@"ClickItemVisitor", NSSelectorFromString(@"reset"),
+                                           "v16@0:8", (IMP)DDResetVisitor);
     }
     if (available[@"window_sizing"].boolValue) {
         originalConstrainedSize = (void *)DDReplace(@"MainWindowLayoutController", DDSizeSelector(),
